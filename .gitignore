@@ -1,0 +1,6 @@
+bin/
+CLAUDE.md
+.claude/
+NOTES.md
+.DS_Store
+*.md

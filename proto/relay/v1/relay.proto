@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package relay.v1;
+
+option go_package = "github.com/iviraa/relay/gen/relay/v1;relayv1";
+
+// Public entry point for apps that want to notify a device.
+service Sender {
+  rpc Send(SendRequest) returns (SendResponse);
+}
+
+message SendRequest {
+  string device_id = 1;
+  string title = 2;
+  string body = 3;
+}
+
+message SendResponse {
+  string message_id = 1;
+}
+
+// Runs on every connection server.
+service Gateway {
+  // Long-lived stream held open by each device.
+  rpc Connect(stream DeviceFrame) returns (stream GatewayFrame);
+  // Called by delivery workers to push one notification to a device.
+  rpc Deliver(DeliverRequest) returns (DeliverResponse);
+}
+
+message DeviceFrame {
+  oneof frame {
+    Hello hello = 1;
+    Ack ack = 2;
+  }
+}
+
+message Hello {
+  string device_id = 1;
+}
+
+message Ack {
+  string message_id = 1;
+}
+
+message GatewayFrame {
+  oneof frame {
+    Notification notification = 1;
+  }
+}
+
+message Notification {
+  string message_id = 1;
+  string title = 2;
+  string body = 3;
+  int64 sent_at_unix_ms = 4;
+}
+
+// Also the Kafka record value, keyed by device_id.
+message DeliverRequest {
+  string device_id = 1;
+  Notification notification = 2;
+}
+
+message DeliverResponse {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    ACCEPTED = 1; // queued on the device's open stream
+    OFFLINE = 2;  // no stream for this device on this server
+  }
+  Status status = 1;
+}
