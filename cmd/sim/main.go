@@ -12,12 +12,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
 )
 
 var connected, received atomic.Int64
 
 func main() {
-	target := flag.String("gateway", "localhost:7002", "gateway address")
+	target := flag.String("lb", "localhost:7080", "load balancer address")
 	n := flag.Int("devices", 10, "number of simulated devices")
 	flag.Parse()
 
@@ -52,7 +53,8 @@ func run(target, id string) {
 }
 
 func stream(client relayv1.GatewayClient, id string) error {
-	s, err := client.Connect(context.Background())
+	ctx := metadata.AppendToOutgoingContext(context.Background(), "x-device-id", id)
+	s, err := client.Connect(ctx)
 	if err != nil {
 		return err
 	}

@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log/slog"
 	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
@@ -13,12 +16,13 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 )
 
 func main() {
 	brokers := flag.String("kafka", "localhost:9092", "kafka broker")
-	target := flag.String("gateway", "localhost:7002", "gateway address")
+	target := flag.String("lb", "localhost:7080", "load balancer address")
 	flag.Parse()
 
 	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -41,12 +45,19 @@ func main() {
 	}
 	defer cl.Close()
 
-	ctx := context.Background()
-	slog.Info("worker started", "gateway", *target)
-	for {
+	// A signal stops polling, but the batch in hand still finishes and commits,
+	// and Close leaves the group so a restarted worker gets partitions right away.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	work := context.Background()
+
+	slog.Info("worker started", "lb", *target)
+	for ctx.Err() == nil {
 		fetches := cl.PollFetches(ctx)
 		fetches.EachError(func(topic string, p int32, err error) {
-			slog.Error("fetch", "partition", p, "err", err)
+			if !errors.Is(err, context.Canceled) {
+				slog.Error("fetch", "partition", p, "err", err)
+			}
 		})
 
 		// Partitions run in parallel; records within one stay in order.
@@ -54,17 +65,18 @@ func main() {
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
 			wg.Go(func() {
 				for _, r := range p.Records {
-					deliver(ctx, gw, r)
+					deliver(work, gw, r)
 				}
 			})
 		})
 		wg.Wait()
 
 		// Commit only after delivery, so a crash replays instead of losing messages.
-		if err := cl.CommitUncommittedOffsets(ctx); err != nil {
+		if err := cl.CommitUncommittedOffsets(work); err != nil {
 			slog.Error("commit", "err", err)
 		}
 	}
+	slog.Info("worker stopping")
 }
 
 func deliver(ctx context.Context, gw relayv1.GatewayClient, r *kgo.Record) {
@@ -75,7 +87,8 @@ func deliver(ctx context.Context, gw relayv1.GatewayClient, r *kgo.Record) {
 	}
 
 	for backoff := 100 * time.Millisecond; ; backoff = min(backoff*2, 5*time.Second) {
-		res, err := gw.Deliver(ctx, &req)
+		// The lb hashes on this header, so the call lands on the gateway holding the device.
+		res, err := gw.Deliver(metadata.AppendToOutgoingContext(ctx, "x-device-id", req.DeviceId), &req)
 		if err == nil {
 			// shortcut: offline messages are dropped, add the offline inbox in slice 3
 			slog.Info("delivered", "device", req.DeviceId, "message", req.Notification.GetMessageId(), "status", res.Status)
