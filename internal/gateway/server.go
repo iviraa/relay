@@ -20,12 +20,18 @@ type device struct {
 type Server struct {
 	relayv1.UnimplementedGatewayServer
 
-	mu      sync.Mutex
-	devices map[string]*device
+	mu       sync.Mutex
+	devices  map[string]*device
+	draining chan struct{}
 }
 
 func New() *Server {
-	return &Server{devices: make(map[string]*device)}
+	return &Server{devices: make(map[string]*device), draining: make(chan struct{})}
+}
+
+// Drain ends every device stream so devices reconnect elsewhere.
+func (s *Server) Drain() {
+	close(s.draining)
 }
 
 func (s *Server) Connect(stream relayv1.Gateway_ConnectServer) error {
@@ -66,6 +72,8 @@ func (s *Server) Connect(stream relayv1.Gateway_ConnectServer) error {
 			return nil
 		case <-stream.Context().Done():
 			return nil
+		case <-s.draining:
+			return status.Error(codes.Unavailable, "gateway draining")
 		}
 	}
 }
