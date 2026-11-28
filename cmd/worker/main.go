@@ -12,6 +12,7 @@ import (
 	"time"
 
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
+	"github.com/iviraa/relay/internal/inbox"
 	"github.com/iviraa/relay/internal/queue"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
@@ -23,7 +24,15 @@ import (
 func main() {
 	brokers := flag.String("kafka", "localhost:9092", "kafka broker")
 	target := flag.String("lb", "localhost:7080", "load balancer address")
+	db := flag.String("db", "postgres://relay:relay@localhost:5434/relay", "postgres url for the offline inbox")
 	flag.Parse()
+
+	in, err := inbox.Open(context.Background(), *db)
+	if err != nil {
+		slog.Error("open inbox", "err", err)
+		os.Exit(1)
+	}
+	defer in.Close()
 
 	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -65,7 +74,7 @@ func main() {
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
 			wg.Go(func() {
 				for _, r := range p.Records {
-					deliver(work, gw, r)
+					deliver(work, gw, in, r)
 				}
 			})
 		})
@@ -79,7 +88,7 @@ func main() {
 	slog.Info("worker stopping")
 }
 
-func deliver(ctx context.Context, gw relayv1.GatewayClient, r *kgo.Record) {
+func deliver(ctx context.Context, gw relayv1.GatewayClient, in *inbox.Inbox, r *kgo.Record) {
 	var req relayv1.DeliverRequest
 	if err := proto.Unmarshal(r.Value, &req); err != nil {
 		slog.Error("bad record, skipping", "offset", r.Offset, "err", err)
@@ -89,12 +98,14 @@ func deliver(ctx context.Context, gw relayv1.GatewayClient, r *kgo.Record) {
 	for backoff := 100 * time.Millisecond; ; backoff = min(backoff*2, 5*time.Second) {
 		// The lb hashes on this header, so the call lands on the gateway holding the device.
 		res, err := gw.Deliver(metadata.AppendToOutgoingContext(ctx, "x-device-id", req.DeviceId), &req)
+		if err == nil && res.Status == relayv1.DeliverResponse_OFFLINE {
+			err = in.Store(ctx, req.DeviceId, req.Notification)
+		}
 		if err == nil {
-			// shortcut: offline messages are dropped, add the offline inbox in slice 3
 			slog.Info("delivered", "device", req.DeviceId, "message", req.Notification.GetMessageId(), "status", res.Status)
 			return
 		}
-		slog.Warn("gateway unavailable, retrying", "device", req.DeviceId, "err", err, "in", backoff)
+		slog.Warn("delivery failed, retrying", "device", req.DeviceId, "err", err, "in", backoff)
 		time.Sleep(backoff)
 	}
 }

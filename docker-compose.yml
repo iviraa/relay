@@ -3,3 +3,12 @@ services:
     image: apache/kafka:4.0.0
     ports:
       - "9092:9092"
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: relay
+      POSTGRES_DB: relay
+    ports:
+      - "5434:5432"
