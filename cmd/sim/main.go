@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync/atomic"
 	"time"
 
@@ -44,11 +45,18 @@ func run(target, id string) {
 	defer conn.Close()
 	client := relayv1.NewGatewayClient(conn)
 
-	for backoff := time.Second; ; backoff = min(backoff*2, 30*time.Second) {
-		if err := stream(client, id); err != nil {
-			slog.Warn("stream ended, reconnecting", "device", id, "err", err, "in", backoff)
+	backoff := time.Second
+	for {
+		start := time.Now()
+		err := stream(client, id)
+		if time.Since(start) > 10*time.Second {
+			backoff = time.Second // the last stream was healthy, so start over
 		}
-		time.Sleep(backoff)
+		// Jitter spreads a mass reconnect out instead of hitting the lb all at once.
+		wait := backoff/2 + rand.N(backoff/2)
+		slog.Debug("stream ended, reconnecting", "device", id, "err", err, "in", wait)
+		time.Sleep(wait)
+		backoff = min(backoff*2, 30*time.Second)
 	}
 }
 
