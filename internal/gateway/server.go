@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
+	"github.com/iviraa/relay/internal/inbox"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -20,13 +21,14 @@ type device struct {
 type Server struct {
 	relayv1.UnimplementedGatewayServer
 
+	inbox    *inbox.Inbox // nil disables offline delivery
 	mu       sync.Mutex
 	devices  map[string]*device
 	draining chan struct{}
 }
 
-func New() *Server {
-	return &Server{devices: make(map[string]*device), draining: make(chan struct{})}
+func New(in *inbox.Inbox) *Server {
+	return &Server{inbox: in, devices: make(map[string]*device), draining: make(chan struct{})}
 }
 
 // Drain ends every device stream so devices reconnect elsewhere.
@@ -49,6 +51,7 @@ func (s *Server) Connect(stream relayv1.Gateway_ConnectServer) error {
 	s.register(id, d)
 	defer s.unregister(id, d)
 
+	var fromInbox sync.Map
 	go func() {
 		for {
 			f, err := stream.Recv()
@@ -56,11 +59,33 @@ func (s *Server) Connect(stream relayv1.Gateway_ConnectServer) error {
 				close(d.done)
 				return
 			}
-			if ack := f.GetAck(); ack != nil {
-				slog.Debug("ack", "device", id, "message", ack.MessageId)
+			ack := f.GetAck()
+			if ack == nil {
+				continue
+			}
+			// Only inbox messages need a delete; live ones were never stored.
+			if _, ok := fromInbox.LoadAndDelete(ack.MessageId); ok {
+				if err := s.inbox.Delete(context.Background(), id, ack.MessageId); err != nil {
+					slog.Warn("inbox delete", "device", id, "err", err)
+				}
 			}
 		}
 	}()
+
+	// Flush what queued up while the device was away, before any live message.
+	// shortcut: a message stored while its device is mid-connect waits for the next reconnect.
+	if s.inbox != nil {
+		pending, err := s.inbox.Pending(stream.Context(), id)
+		if err != nil {
+			slog.Warn("inbox read", "device", id, "err", err)
+		}
+		for _, n := range pending {
+			fromInbox.Store(n.MessageId, true)
+			if err := stream.Send(&relayv1.GatewayFrame{Frame: &relayv1.GatewayFrame_Notification{Notification: n}}); err != nil {
+				return err
+			}
+		}
+	}
 
 	for {
 		select {

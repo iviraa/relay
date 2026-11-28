@@ -12,6 +12,7 @@ import (
 
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/gateway"
+	"github.com/iviraa/relay/internal/inbox"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -21,7 +22,15 @@ import (
 func main() {
 	addr := flag.String("addr", ":7002", "listen address")
 	drainWait := flag.Duration("drain-wait", 3*time.Second, "time for the lb to see NOT_SERVING before streams close")
+	db := flag.String("db", "postgres://relay:relay@localhost:5434/relay", "postgres url for the offline inbox")
 	flag.Parse()
+
+	in, err := inbox.Open(context.Background(), *db)
+	if err != nil {
+		slog.Error("open inbox", "err", err)
+		os.Exit(1)
+	}
+	defer in.Close()
 
 	lis, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -29,7 +38,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	gw := gateway.New()
+	gw := gateway.New(in)
 	hs := health.NewServer()
 	srv := grpc.NewServer(
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),

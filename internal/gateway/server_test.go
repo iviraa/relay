@@ -15,7 +15,7 @@ import (
 func TestDeliverToConnectedAndOfflineDevice(t *testing.T) {
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
-	gw := New()
+	gw := New(nil)
 	relayv1.RegisterGatewayServer(srv, gw)
 	go srv.Serve(lis)
 	defer srv.Stop()
