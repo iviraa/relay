@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,6 +26,7 @@ func main() {
 	brokers := flag.String("kafka", "localhost:9092", "kafka broker")
 	target := flag.String("lb", "localhost:7080", "load balancer address")
 	db := flag.String("db", "postgres://relay:relay@localhost:5434/relay", "postgres url for the offline inbox")
+	parallel := flag.Int("parallel", 256, "max devices delivered to at once")
 	flag.Parse()
 
 	in, err := inbox.Open(context.Background(), *db)
@@ -69,17 +71,35 @@ func main() {
 			}
 		})
 
-		// Partitions run in parallel; records within one stay in order.
+		// Order only matters per device, so devices deliver in parallel
+		// while each device's own messages stay in order.
 		var wg sync.WaitGroup
+		var aborted atomic.Bool
+		sem := make(chan struct{}, *parallel)
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-			wg.Go(func() {
-				for _, r := range p.Records {
-					deliver(work, gw, in, r)
-				}
-			})
+			byDevice := map[string][]*kgo.Record{}
+			for _, r := range p.Records {
+				byDevice[string(r.Key)] = append(byDevice[string(r.Key)], r)
+			}
+			for _, recs := range byDevice {
+				sem <- struct{}{}
+				wg.Go(func() {
+					defer func() { <-sem }()
+					for _, r := range recs {
+						if !deliver(work, ctx, gw, in, r) {
+							aborted.Store(true)
+							return
+						}
+					}
+				})
+			}
 		})
 		wg.Wait()
 
+		if aborted.Load() {
+			slog.Warn("stopped mid-batch, leaving offsets uncommitted so the batch replays")
+			break
+		}
 		// Commit only after delivery, so a crash replays instead of losing messages.
 		if err := cl.CommitUncommittedOffsets(work); err != nil {
 			slog.Error("commit", "err", err)
@@ -88,11 +108,12 @@ func main() {
 	slog.Info("worker stopping")
 }
 
-func deliver(ctx context.Context, gw relayv1.GatewayClient, in *inbox.Inbox, r *kgo.Record) {
+// deliver retries until it succeeds, or returns false if quit fires first.
+func deliver(ctx, quit context.Context, gw relayv1.GatewayClient, in *inbox.Inbox, r *kgo.Record) bool {
 	var req relayv1.DeliverRequest
 	if err := proto.Unmarshal(r.Value, &req); err != nil {
 		slog.Error("bad record, skipping", "offset", r.Offset, "err", err)
-		return
+		return true
 	}
 
 	for backoff := 100 * time.Millisecond; ; backoff = min(backoff*2, 5*time.Second) {
@@ -102,10 +123,14 @@ func deliver(ctx context.Context, gw relayv1.GatewayClient, in *inbox.Inbox, r *
 			err = in.Store(ctx, req.DeviceId, req.Notification)
 		}
 		if err == nil {
-			slog.Info("delivered", "device", req.DeviceId, "message", req.Notification.GetMessageId(), "status", res.Status)
-			return
+			slog.Debug("delivered", "device", req.DeviceId, "message", req.Notification.GetMessageId(), "status", res.Status)
+			return true
 		}
 		slog.Warn("delivery failed, retrying", "device", req.DeviceId, "err", err, "in", backoff)
-		time.Sleep(backoff)
+		select {
+		case <-quit.Done():
+			return false
+		case <-time.After(backoff):
+		}
 	}
 }
