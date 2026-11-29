@@ -18,18 +18,40 @@ import (
 
 var connected, received atomic.Int64
 
+// End-to-end latency in 1ms buckets; the last bucket holds everything >= 1s.
+var latency [1001]atomic.Int64
+
 func main() {
 	target := flag.String("lb", "localhost:7080", "load balancer address")
 	n := flag.Int("devices", 10, "number of simulated devices")
 	flag.Parse()
 
 	for i := range *n {
+		if i%100 == 0 {
+			time.Sleep(20 * time.Millisecond) // ramp up instead of a SYN flood
+		}
 		go run(*target, fmt.Sprintf("device-%d", i))
 	}
 
 	for range time.Tick(5 * time.Second) {
-		slog.Info("stats", "connected", connected.Load(), "received", received.Load())
+		slog.Info("stats", "connected", connected.Load(), "received", received.Load(),
+			"p50_ms", percentile(0.50), "p99_ms", percentile(0.99))
 	}
+}
+
+func percentile(p float64) int {
+	var total int64
+	for i := range latency {
+		total += latency[i].Load()
+	}
+	want := int64(float64(total) * p)
+	var seen int64
+	for i := range latency {
+		if seen += latency[i].Load(); seen > want {
+			return i
+		}
+	}
+	return 0
 }
 
 // Each device gets its own TCP connection, like a real phone.
@@ -82,7 +104,9 @@ func stream(client relayv1.GatewayClient, id string) error {
 			continue
 		}
 		received.Add(1)
-		slog.Info("notification", "device", id, "title", n.Title, "latency_ms", time.Now().UnixMilli()-n.SentAtUnixMs)
+		ms := time.Now().UnixMilli() - n.SentAtUnixMs
+		latency[min(max(ms, 0), 1000)].Add(1)
+		slog.Debug("notification", "device", id, "title", n.Title, "latency_ms", ms)
 		if err := s.Send(&relayv1.DeviceFrame{Frame: &relayv1.DeviceFrame_Ack{Ack: &relayv1.Ack{MessageId: n.MessageId}}}); err != nil {
 			return err
 		}
