@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,6 +14,8 @@ import (
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/gateway"
 	"github.com/iviraa/relay/internal/inbox"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -23,6 +26,7 @@ func main() {
 	addr := flag.String("addr", ":7002", "listen address")
 	drainWait := flag.Duration("drain-wait", 3*time.Second, "time for the lb to see NOT_SERVING before streams close")
 	db := flag.String("db", "postgres://relay:relay@localhost:5434/relay", "postgres url for the offline inbox")
+	metrics := flag.String("metrics", ":9102", "prometheus metrics address")
 	flag.Parse()
 
 	in, err := inbox.Open(context.Background(), *db)
@@ -52,6 +56,12 @@ func main() {
 			slog.Info("stats", "connected", gw.Connected())
 		}
 	}()
+
+	prometheus.MustRegister(prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{Name: "relay_gateway_connected_devices", Help: "Open device streams on this gateway."},
+		func() float64 { return float64(gw.Connected()) },
+	))
+	go http.ListenAndServe(*metrics, promhttp.Handler())
 
 	go func() {
 		slog.Info("gateway listening", "addr", *addr)

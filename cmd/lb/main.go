@@ -10,6 +10,9 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 type backendKey struct{}
@@ -18,12 +21,19 @@ func main() {
 	addr := flag.String("addr", ":7080", "listen address")
 	backends := flag.String("backends", "localhost:7002", "comma-separated gateway addresses")
 	every := flag.Duration("health-interval", time.Second, "how often to health check each gateway")
+	metrics := flag.String("metrics", ":9180", "prometheus metrics address")
 	flag.Parse()
 
 	bal := newBalancer(strings.Split(*backends, ","))
 	for _, b := range bal.backends {
 		go bal.watch(context.Background(), b, *every)
 	}
+
+	prometheus.MustRegister(prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{Name: "relay_lb_streams", Help: "Device streams proxied right now."},
+		func() float64 { return float64(bal.activeStreams()) },
+	))
+	go http.ListenAndServe(*metrics, promhttp.Handler())
 
 	// gRPC runs on HTTP/2; without TLS that means h2c on both sides.
 	h2c := new(http.Protocols)

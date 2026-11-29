@@ -12,3 +12,10 @@ services:
       POSTGRES_DB: relay
     ports:
       - "5434:5432"
+
+  prometheus:
+    image: prom/prometheus:v3.0.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"

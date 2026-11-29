@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -15,6 +16,9 @@ import (
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/inbox"
 	"github.com/iviraa/relay/internal/queue"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -27,7 +31,9 @@ func main() {
 	target := flag.String("lb", "localhost:7080", "load balancer address")
 	db := flag.String("db", "postgres://relay:relay@localhost:5434/relay", "postgres url for the offline inbox")
 	parallel := flag.Int("parallel", 256, "max devices delivered to at once")
+	metrics := flag.String("metrics", ":9190", "prometheus metrics address")
 	flag.Parse()
+	go http.ListenAndServe(*metrics, promhttp.Handler())
 
 	in, err := inbox.Open(context.Background(), *db)
 	if err != nil {
@@ -108,6 +114,15 @@ func main() {
 	slog.Info("worker stopping")
 }
 
+var (
+	deliveries = promauto.NewCounterVec(prometheus.CounterOpts{Name: "relay_worker_deliveries_total", Help: "Messages handed to a gateway or the inbox, by gateway status."}, []string{"status"})
+	sendToHandoff = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "relay_worker_delivery_seconds",
+		Help:    "Time from the api accepting a message to a gateway or the inbox taking it.",
+		Buckets: prometheus.ExponentialBuckets(0.001, 2, 14),
+	})
+)
+
 // deliver retries until it succeeds, or returns false if quit fires first.
 func deliver(ctx, quit context.Context, gw relayv1.GatewayClient, in *inbox.Inbox, r *kgo.Record) bool {
 	var req relayv1.DeliverRequest
@@ -123,6 +138,8 @@ func deliver(ctx, quit context.Context, gw relayv1.GatewayClient, in *inbox.Inbo
 			err = in.Store(ctx, req.DeviceId, req.Notification)
 		}
 		if err == nil {
+			deliveries.WithLabelValues(res.Status.String()).Inc()
+			sendToHandoff.Observe(time.Since(time.UnixMilli(req.Notification.GetSentAtUnixMs())).Seconds())
 			slog.Debug("delivered", "device", req.DeviceId, "message", req.Notification.GetMessageId(), "status", res.Status)
 			return true
 		}

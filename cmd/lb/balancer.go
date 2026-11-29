@@ -8,9 +8,16 @@ import (
 	"time"
 
 	"github.com/iviraa/relay/internal/ring"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+)
+
+var (
+	healthyBackends = promauto.NewGauge(prometheus.GaugeOpts{Name: "relay_lb_healthy_backends", Help: "Gateways currently in the ring."})
+	movedStreams    = promauto.NewCounter(prometheus.CounterOpts{Name: "relay_lb_moved_streams_total", Help: "Device streams cut because their owner changed."})
 )
 
 type stream struct {
@@ -84,7 +91,15 @@ func (b *balancer) setHealth(backend string, ok bool) {
 			moved++
 		}
 	}
+	healthyBackends.Set(float64(len(up)))
+	movedStreams.Add(float64(moved))
 	slog.Info("backend health changed", "backend", backend, "healthy", ok, "up", len(up), "moved_streams", moved)
+}
+
+func (b *balancer) activeStreams() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.streams)
 }
 
 func (b *balancer) watch(ctx context.Context, backend string, every time.Duration) {
