@@ -12,8 +12,9 @@ import (
 	"time"
 
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
+	"github.com/iviraa/relay/internal/tlsconf"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 )
 
 func main() {
@@ -22,7 +23,13 @@ func main() {
 	devices := flag.Int("devices", 1000, "send to device-0 .. device-(devices-1)")
 	workers := flag.Int("c", 32, "concurrent senders")
 	rate := flag.Int("rate", 0, "messages per second across all senders, 0 for as fast as possible")
+	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
+	tlsCfg, err := tlsconf.Load(*certs)
+	if err != nil {
+		slog.Error("load certs", "err", err)
+		os.Exit(1)
+	}
 
 	// A shared ticker paces all senders, so latency is measured at a steady load.
 	var tick <-chan time.Time
@@ -30,7 +37,7 @@ func main() {
 		tick = time.NewTicker(time.Second / time.Duration(*rate)).C
 	}
 
-	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
 	if err != nil {
 		slog.Error("dial", "err", err)
 		os.Exit(1)

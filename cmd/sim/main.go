@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"os"
 	"sync/atomic"
 	"time"
 
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
+	"github.com/iviraa/relay/internal/tlsconf"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 )
@@ -21,10 +23,19 @@ var connected, received atomic.Int64
 // End-to-end latency in 1ms buckets; the last bucket holds everything >= 1s.
 var latency [1001]atomic.Int64
 
+var creds credentials.TransportCredentials
+
 func main() {
 	target := flag.String("lb", "localhost:7080", "load balancer address")
 	n := flag.Int("devices", 10, "number of simulated devices")
+	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
+	tlsCfg, err := tlsconf.Load(*certs)
+	if err != nil {
+		slog.Error("load certs", "err", err)
+		os.Exit(1)
+	}
+	creds = credentials.NewTLS(tlsCfg)
 
 	for i := range *n {
 		if i%100 == 0 {
@@ -57,7 +68,7 @@ func percentile(p float64) int {
 // Each device gets its own TCP connection, like a real phone.
 func run(target, id string) {
 	conn, err := grpc.NewClient(target,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 	)
 	if err != nil {

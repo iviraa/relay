@@ -6,7 +6,7 @@ import (
 )
 
 func TestHealthChangeMovesOnlyAffectedStreams(t *testing.T) {
-	b := newBalancer([]string{"g1", "g2", "g3"})
+	b := newBalancer([]string{"g1", "g2", "g3"}, nil)
 	if b.open("d", func() {}) != nil {
 		t.Fatal("no backend is healthy yet, open should fail")
 	}

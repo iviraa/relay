@@ -16,12 +16,13 @@ import (
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/inbox"
 	"github.com/iviraa/relay/internal/queue"
+	"github.com/iviraa/relay/internal/tlsconf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 )
@@ -32,6 +33,7 @@ func main() {
 	db := flag.String("db", "postgres://relay:relay@localhost:5434/relay", "postgres url for the offline inbox")
 	parallel := flag.Int("parallel", 256, "max devices delivered to at once")
 	metrics := flag.String("metrics", ":9190", "prometheus metrics address")
+	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
 	go http.ListenAndServe(*metrics, promhttp.Handler())
 
@@ -42,7 +44,13 @@ func main() {
 	}
 	defer in.Close()
 
-	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	tlsCfg, err := tlsconf.Load(*certs)
+	if err != nil {
+		slog.Error("load certs", "err", err)
+		os.Exit(1)
+	}
+
+	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
 	if err != nil {
 		slog.Error("dial gateway", "err", err)
 		os.Exit(1)
@@ -115,7 +123,7 @@ func main() {
 }
 
 var (
-	deliveries = promauto.NewCounterVec(prometheus.CounterOpts{Name: "relay_worker_deliveries_total", Help: "Messages handed to a gateway or the inbox, by gateway status."}, []string{"status"})
+	deliveries    = promauto.NewCounterVec(prometheus.CounterOpts{Name: "relay_worker_deliveries_total", Help: "Messages handed to a gateway or the inbox, by gateway status."}, []string{"status"})
 	sendToHandoff = promauto.NewHistogram(prometheus.HistogramOpts{
 		Name:    "relay_worker_delivery_seconds",
 		Help:    "Time from the api accepting a message to a gateway or the inbox taking it.",

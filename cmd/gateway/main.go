@@ -14,9 +14,11 @@ import (
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/gateway"
 	"github.com/iviraa/relay/internal/inbox"
+	"github.com/iviraa/relay/internal/tlsconf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
@@ -27,7 +29,14 @@ func main() {
 	drainWait := flag.Duration("drain-wait", 3*time.Second, "time for the lb to see NOT_SERVING before streams close")
 	db := flag.String("db", "postgres://relay:relay@localhost:5434/relay", "postgres url for the offline inbox")
 	metrics := flag.String("metrics", ":9102", "prometheus metrics address")
+	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
+
+	tlsCfg, err := tlsconf.Load(*certs)
+	if err != nil {
+		slog.Error("load certs", "err", err)
+		os.Exit(1)
+	}
 
 	in, err := inbox.Open(context.Background(), *db)
 	if err != nil {
@@ -45,6 +54,7 @@ func main() {
 	gw := gateway.New(in)
 	hs := health.NewServer()
 	srv := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(tlsCfg)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)

@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iviraa/relay/internal/tlsconf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"google.golang.org/grpc/credentials"
 )
 
 type backendKey struct{}
@@ -22,9 +24,15 @@ func main() {
 	backends := flag.String("backends", "localhost:7002", "comma-separated gateway addresses")
 	every := flag.Duration("health-interval", time.Second, "how often to health check each gateway")
 	metrics := flag.String("metrics", ":9180", "prometheus metrics address")
+	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
+	tlsCfg, err := tlsconf.Load(*certs)
+	if err != nil {
+		slog.Error("load certs", "err", err)
+		os.Exit(1)
+	}
 
-	bal := newBalancer(strings.Split(*backends, ","))
+	bal := newBalancer(strings.Split(*backends, ","), credentials.NewTLS(tlsCfg))
 	for _, b := range bal.backends {
 		go bal.watch(context.Background(), b, *every)
 	}
@@ -35,16 +43,16 @@ func main() {
 	))
 	go http.ListenAndServe(*metrics, promhttp.Handler())
 
-	// gRPC runs on HTTP/2; without TLS that means h2c on both sides.
-	h2c := new(http.Protocols)
-	h2c.SetUnencryptedHTTP2(true)
+	// gRPC needs HTTP/2; TLS on both sides, so ALPN negotiates h2.
+	h2 := new(http.Protocols)
+	h2.SetHTTP2(true)
 
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Context().Value(backendKey{}).(string)
 		},
-		Transport:     &http.Transport{Protocols: h2c},
+		Transport:     &http.Transport{Protocols: h2, TLSClientConfig: tlsCfg},
 		FlushInterval: -1, // stream frames through immediately
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if !errors.Is(err, context.Canceled) {
@@ -83,9 +91,9 @@ func main() {
 		proxy.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), backendKey{}, b)))
 	})
 
-	srv := &http.Server{Addr: *addr, Handler: handler, Protocols: h2c}
+	srv := &http.Server{Addr: *addr, Handler: handler, Protocols: h2, TLSConfig: tlsCfg}
 	slog.Info("lb listening", "addr", *addr, "backends", *backends)
-	if err := srv.ListenAndServe(); err != nil {
+	if err := srv.ListenAndServeTLS("", ""); err != nil {
 		slog.Error("serve", "err", err)
 		os.Exit(1)
 	}

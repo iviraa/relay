@@ -11,7 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
@@ -28,6 +28,7 @@ type stream struct {
 
 type balancer struct {
 	backends []string
+	creds    credentials.TransportCredentials
 	ring     atomic.Pointer[ring.Ring]
 
 	mu      sync.Mutex
@@ -35,8 +36,8 @@ type balancer struct {
 	streams map[*stream]struct{}
 }
 
-func newBalancer(backends []string) *balancer {
-	b := &balancer{backends: backends, healthy: map[string]bool{}, streams: map[*stream]struct{}{}}
+func newBalancer(backends []string, creds credentials.TransportCredentials) *balancer {
+	b := &balancer{backends: backends, creds: creds, healthy: map[string]bool{}, streams: map[*stream]struct{}{}}
 	b.ring.Store(ring.New(nil))
 	return b
 }
@@ -103,7 +104,7 @@ func (b *balancer) activeStreams() int {
 }
 
 func (b *balancer) watch(ctx context.Context, backend string, every time.Duration) {
-	conn, err := grpc.NewClient(backend, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(backend, grpc.WithTransportCredentials(b.creds))
 	if err != nil {
 		slog.Error("health client", "backend", backend, "err", err)
 		return

@@ -12,9 +12,11 @@ import (
 
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/queue"
+	"github.com/iviraa/relay/internal/tlsconf"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -57,6 +59,7 @@ func main() {
 	addr := flag.String("addr", ":7001", "listen address")
 	brokers := flag.String("kafka", "localhost:9092", "kafka broker")
 	partitions := flag.Int("partitions", 6, "partitions for the notifications topic")
+	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
 
 	cl, err := kgo.NewClient(kgo.SeedBrokers(*brokers))
@@ -73,12 +76,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	tlsCfg, err := tlsconf.Load(*certs)
+	if err != nil {
+		slog.Error("load certs", "err", err)
+		os.Exit(1)
+	}
+
 	lis, err := net.Listen("tcp", *addr)
 	if err != nil {
 		slog.Error("listen", "err", err)
 		os.Exit(1)
 	}
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)))
 	relayv1.RegisterSenderServer(srv, &sender{kafka: cl})
 
 	slog.Info("api listening", "addr", *addr)
