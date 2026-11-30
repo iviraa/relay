@@ -11,13 +11,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iviraa/relay/internal/telemetry"
 	"github.com/iviraa/relay/internal/tlsconf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc/credentials"
 )
 
 type backendKey struct{}
+
+func notStream(r *http.Request) bool { return !strings.HasSuffix(r.URL.Path, "/Connect") }
+
+func spanName(_ string, r *http.Request) string { return "lb " + r.URL.Path }
 
 func main() {
 	addr := flag.String("addr", ":7080", "listen address")
@@ -26,6 +32,12 @@ func main() {
 	metrics := flag.String("metrics", ":9180", "prometheus metrics address")
 	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
+	shutdown, err := telemetry.Start(context.Background(), "lb")
+	if err != nil {
+		slog.Error("tracing", "err", err)
+		os.Exit(1)
+	}
+	defer shutdown(context.Background())
 	tlsCfg, err := tlsconf.Load(*certs)
 	if err != nil {
 		slog.Error("load certs", "err", err)
@@ -52,7 +64,7 @@ func main() {
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Context().Value(backendKey{}).(string)
 		},
-		Transport:     &http.Transport{Protocols: h2, TLSClientConfig: tlsCfg},
+		Transport:     otelhttp.NewTransport(&http.Transport{Protocols: h2, TLSClientConfig: tlsCfg}, otelhttp.WithFilter(notStream), otelhttp.WithSpanNameFormatter(spanName)),
 		FlushInterval: -1, // stream frames through immediately
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if !errors.Is(err, context.Canceled) {
@@ -91,7 +103,7 @@ func main() {
 		proxy.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), backendKey{}, b)))
 	})
 
-	srv := &http.Server{Addr: *addr, Handler: handler, Protocols: h2, TLSConfig: tlsCfg}
+	srv := &http.Server{Addr: *addr, Handler: otelhttp.NewHandler(handler, "lb", otelhttp.WithFilter(notStream), otelhttp.WithSpanNameFormatter(spanName)), Protocols: h2, TLSConfig: tlsCfg}
 	slog.Info("lb listening", "addr", *addr, "backends", *backends)
 	if err := srv.ListenAndServeTLS("", ""); err != nil {
 		slog.Error("serve", "err", err)

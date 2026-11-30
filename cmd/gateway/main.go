@@ -14,9 +14,11 @@ import (
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/gateway"
 	"github.com/iviraa/relay/internal/inbox"
+	"github.com/iviraa/relay/internal/telemetry"
 	"github.com/iviraa/relay/internal/tlsconf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
@@ -31,6 +33,12 @@ func main() {
 	metrics := flag.String("metrics", ":9102", "prometheus metrics address")
 	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
+	shutdown, err := telemetry.Start(context.Background(), "gateway")
+	if err != nil {
+		slog.Error("tracing", "err", err)
+		os.Exit(1)
+	}
+	defer shutdown(context.Background())
 
 	tlsCfg, err := tlsconf.Load(*certs)
 	if err != nil {
@@ -55,6 +63,7 @@ func main() {
 	hs := health.NewServer()
 	srv := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsCfg)),
+		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithFilter(telemetry.SkipStreams))),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)

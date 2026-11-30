@@ -16,11 +16,16 @@ import (
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/inbox"
 	"github.com/iviraa/relay/internal/queue"
+	"github.com/iviraa/relay/internal/telemetry"
 	"github.com/iviraa/relay/internal/tlsconf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
@@ -36,6 +41,12 @@ func main() {
 	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
 	go http.ListenAndServe(*metrics, promhttp.Handler())
+	shutdown, err := telemetry.Start(context.Background(), "worker")
+	if err != nil {
+		slog.Error("tracing", "err", err)
+		os.Exit(1)
+	}
+	defer shutdown(context.Background())
 
 	in, err := inbox.Open(context.Background(), *db)
 	if err != nil {
@@ -50,7 +61,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
+	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)), grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
 	if err != nil {
 		slog.Error("dial gateway", "err", err)
 		os.Exit(1)
@@ -122,6 +133,8 @@ func main() {
 	slog.Info("worker stopping")
 }
 
+var tracer = otel.Tracer("relay/worker")
+
 var (
 	deliveries    = promauto.NewCounterVec(prometheus.CounterOpts{Name: "relay_worker_deliveries_total", Help: "Messages handed to a gateway or the inbox, by gateway status."}, []string{"status"})
 	sendToHandoff = promauto.NewHistogram(prometheus.HistogramOpts{
@@ -133,6 +146,10 @@ var (
 
 // deliver retries until it succeeds, or returns false if quit fires first.
 func deliver(ctx, quit context.Context, gw relayv1.GatewayClient, in *inbox.Inbox, r *kgo.Record) bool {
+	ctx, span := tracer.Start(otel.GetTextMapPropagator().Extract(ctx, telemetry.RecordCarrier{R: r}), "deliver",
+		trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attribute.String("device.id", string(r.Key))))
+	defer span.End()
+
 	var req relayv1.DeliverRequest
 	if err := proto.Unmarshal(r.Value, &req); err != nil {
 		slog.Error("bad record, skipping", "offset", r.Offset, "err", err)
@@ -146,11 +163,13 @@ func deliver(ctx, quit context.Context, gw relayv1.GatewayClient, in *inbox.Inbo
 			err = in.Store(ctx, req.DeviceId, req.Notification)
 		}
 		if err == nil {
+			span.SetAttributes(attribute.String("delivery.status", res.Status.String()))
 			deliveries.WithLabelValues(res.Status.String()).Inc()
 			sendToHandoff.Observe(time.Since(time.UnixMilli(req.Notification.GetSentAtUnixMs())).Seconds())
 			slog.Debug("delivered", "device", req.DeviceId, "message", req.Notification.GetMessageId(), "status", res.Status)
 			return true
 		}
+		span.RecordError(err)
 		slog.Warn("delivery failed, retrying", "device", req.DeviceId, "err", err, "in", backoff)
 		select {
 		case <-quit.Done():

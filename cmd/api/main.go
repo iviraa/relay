@@ -12,8 +12,11 @@ import (
 
 	relayv1 "github.com/iviraa/relay/gen/relay/v1"
 	"github.com/iviraa/relay/internal/queue"
+	"github.com/iviraa/relay/internal/telemetry"
 	"github.com/iviraa/relay/internal/tlsconf"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -49,6 +52,7 @@ func (s *sender) Send(ctx context.Context, req *relayv1.SendRequest) (*relayv1.S
 
 	// Keyed by device so one device's messages stay ordered on one partition.
 	rec := &kgo.Record{Topic: queue.Topic, Key: []byte(req.DeviceId), Value: value}
+	otel.GetTextMapPropagator().Inject(ctx, telemetry.RecordCarrier{R: rec})
 	if err := s.kafka.ProduceSync(ctx, rec).FirstErr(); err != nil {
 		return nil, status.Errorf(codes.Unavailable, "enqueue: %v", err)
 	}
@@ -61,6 +65,12 @@ func main() {
 	partitions := flag.Int("partitions", 6, "partitions for the notifications topic")
 	certs := flag.String("certs", "certs", "directory with ca.crt, relay.crt, relay.key")
 	flag.Parse()
+	shutdown, err := telemetry.Start(context.Background(), "api")
+	if err != nil {
+		slog.Error("tracing", "err", err)
+		os.Exit(1)
+	}
+	defer shutdown(context.Background())
 
 	cl, err := kgo.NewClient(kgo.SeedBrokers(*brokers))
 	if err != nil {
@@ -87,7 +97,7 @@ func main() {
 		slog.Error("listen", "err", err)
 		os.Exit(1)
 	}
-	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)))
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)), grpc.StatsHandler(otelgrpc.NewServerHandler()))
 	relayv1.RegisterSenderServer(srv, &sender{kafka: cl})
 
 	slog.Info("api listening", "addr", *addr)
