@@ -1,0 +1,139 @@
+# Gateways need stable names (gateway-0.gateway ...) so the lb's ring stays the same across restarts.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: gateway
+  namespace: relay
+spec:
+  serviceName: gateway
+  replicas: 3
+  selector:
+    matchLabels: { app: gateway }
+  template:
+    metadata:
+      labels: { app: gateway }
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: gateway
+          image: relay:dev
+          imagePullPolicy: IfNotPresent
+          command: [gateway, -addr, ":7002", -db, "postgres://relay:relay@postgres:5432/relay", -certs, /certs]
+          ports:
+            - containerPort: 7002
+          readinessProbe:
+            tcpSocket: { port: 7002 }
+          volumeMounts:
+            - { name: certs, mountPath: /certs, readOnly: true }
+      volumes:
+        - name: certs
+          secret: { secretName: relay-certs }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: relay
+spec:
+  clusterIP: None
+  selector: { app: gateway }
+  ports:
+    - port: 7002
+---
+# The ring is deterministic, so any lb replica routes a device to the same gateway.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lb
+  namespace: relay
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: lb }
+  template:
+    metadata:
+      labels: { app: lb }
+    spec:
+      containers:
+        - name: lb
+          image: relay:dev
+          imagePullPolicy: IfNotPresent
+          command: [lb, -backends, "gateway-0.gateway:7002,gateway-1.gateway:7002,gateway-2.gateway:7002", -certs, /certs]
+          ports:
+            - containerPort: 7080
+          volumeMounts:
+            - { name: certs, mountPath: /certs, readOnly: true }
+      volumes:
+        - name: certs
+          secret: { secretName: relay-certs }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb
+  namespace: relay
+spec:
+  selector: { app: lb }
+  ports:
+    - port: 7080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: relay
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: api }
+  template:
+    metadata:
+      labels: { app: api }
+    spec:
+      containers:
+        - name: api
+          image: relay:dev
+          imagePullPolicy: IfNotPresent
+          command: [api, -kafka, "kafka:9092", -certs, /certs]
+          ports:
+            - containerPort: 7001
+          volumeMounts:
+            - { name: certs, mountPath: /certs, readOnly: true }
+      volumes:
+        - name: certs
+          secret: { secretName: relay-certs }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: relay
+spec:
+  selector: { app: api }
+  ports:
+    - port: 7001
+---
+# Two workers split the topic's partitions through the consumer group.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: relay
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: worker }
+  template:
+    metadata:
+      labels: { app: worker }
+    spec:
+      containers:
+        - name: worker
+          image: relay:dev
+          imagePullPolicy: IfNotPresent
+          command: [worker, -kafka, "kafka:9092", -lb, "lb:7080", -db, "postgres://relay:relay@postgres:5432/relay", -certs, /certs]
+          volumeMounts:
+            - { name: certs, mountPath: /certs, readOnly: true }
+      volumes:
+        - name: certs
+          secret: { secretName: relay-certs }
