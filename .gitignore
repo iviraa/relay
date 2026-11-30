@@ -5,3 +5,4 @@ NOTES.md
 .DS_Store
 *.md
 certs/
+!README.md
